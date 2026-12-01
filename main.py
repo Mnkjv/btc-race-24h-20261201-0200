@@ -1,202 +1,195 @@
-"""cbBTC dip-and-trend bot for make.fun btc-race-24h-20261201-0200.
+"""cbBTC dip-and-recovery trader for make.fun btc-race-24h-20261201-0200.
 
-Long-only, one position at a time, paper USDC starting at $1,000. The dev
-window (24h ending at the open) is a choppy decline with a late recovery:
-buy-and-hold loses about 0.76%, the range is 4.7% top to bottom, and a
-full-size round trip costs roughly 30-40 bps (4 bps fee + 2 bps slippage +
-constant-product impact against ~$750k of pool depth). So the bot only
-trades when the expected move is clearly larger than that cost, and it
-holds for tens of minutes to hours.
+Paper USDC only, starting at $1,000, long-only, one position at a time.
+The dev window this kit ships is a slow grind down with a late snap-back:
+buy-and-hold ends about 0.76% under water, the whole range is 4.7%, and a
+full-size round trip costs roughly 30-40 bps once the 4 bps fee, the 2 bps
+of slippage and the constant-product impact against ~$750k of pool depth
+are all in. A trade therefore has to be worth clearly more than that, and
+the bot would rather sit in cash for hours than pay the spread for a
+coin-flip bounce.
 
-Two ways in (flat only):
-  A. Dip buy: the close has fallen at least DIP_BPS below the rolling
-     high and is bouncing back above the fast EMA on a rising bar. Sharp
-     selloffs on this pool revert; the wide stop survives a retest.
-  B. Trend buy: the fast EMA crosses above the slow EMA while the close
-     sits above the slow EMA and the slow EMA itself is rising. Catches
-     the recovery leg that starts without a deep dip.
+How it gets in (flat only):
+  A. Snap-back dip: the close has dropped DIP_BPS or more from the rolling
+     high and is already turning back up through the fast EMA on a rising
+     bar. Slow bleeds do not qualify; only a sharp flush plus a bounce.
+  B. Recovery cross: the fast EMA pushes back above the slow EMA with the
+     close above the slow EMA and the slow EMA itself climbing. This is
+     the backup for a day that trends instead of flushing.
 
-One way out (once in, after MIN_HOLD_BARS):
-  - Hard stop STOP_BPS below the fill price.
-  - Trailing stop TRAIL_BPS below the highest close since entry.
-  - No exit on EMA cross-down: on the dev window the cross fired
-    mid-rise and gave money back; the trail does the job instead.
-    On this kit's dev window the one dip trade never hits its trail:
-    it rides the recovery to the close of the window.
+How it gets out (in a position, after MIN_HOLD bars):
+  - A hard stop STOP_BPS under the decision close, so a flush that keeps
+    flushing cannot take more than one bad trade's worth.
+  - A trailing stop TRAIL_BPS under the best close since entry, which is
+    what banks a recovery instead of handing it back.
+  - No exit on a fast/slow cross down: on the dev window that signal
+    fired in the middle of the rise and sold the move early.
 
-Risk: full equity per trade, no pyramiding, a cooldown after every exit,
-and no new entries once equity has fallen 10% below its peak (protects
-the 25% max-drawdown guardrail on the race window).
+What keeps it small: full equity in, never adding to a loser, a cooldown
+after every exit, and no fresh entries once equity has slipped 10% under
+its peak, which guards the 25% maximum-drawdown bar on the race window.
 
-Deterministic: pure arithmetic over the closes in arrival order, no clock,
-no environment, no randomness. Decisions use the latest close; fills
-happen at the next bar's open, so every order names max_slippage_bps 200.
+Everything here is deterministic: plain arithmetic over closes in arrival
+order, no clock, no environment, no randomness. Fills land at the next
+bar's open, so each order caps its slippage at 200 bps.
 """
 
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+_VENDOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+if _VENDOR not in sys.path:
+    sys.path.insert(0, _VENDOR)
 import makefun_bars
 
-SYMBOL = "CBBTC"
+ASSET = "CBBTC"
 
-# --- parameters, tuned on this kit's dev window (grade-local is the arbiter) ---
-DIP_BPS = 150            # fall from the rolling high that arms the dip entry
-DIP_WINDOW = 120         # bars of rolling high for the dip entry
-EMA_FAST = 8             # fast EMA span
-EMA_SLOW = 90            # slow EMA span
-SLOPE_BPS = 10           # slow-EMA rise over SLOPE_WINDOW bars for the trend entry
-SLOPE_WINDOW = 30
-TREND_MIN_BARS = 40   # bars of history before the trend entry may fire
-TRADE_SIZE_BPS = 10000   # 100% of equity per entry
-STOP_BPS = 200           # hard stop below the fill
-TRAIL_BPS = 150          # trailing stop below the peak since entry
-MIN_HOLD = 20            # bars before the trailing stop may exit
-COOLDOWN = 30            # bars after an exit before a new entry
-EQUITY_FLOOR_BPS = 9000  # stop opening once equity is below 90% of its peak
-MAX_SLIPPAGE_BPS = 200
+# --- knobs, tuned on this kit's dev window; grade-local is the arbiter ---
+DIP_BPS = 150            # drop from the rolling high that arms a dip buy
+DIP_BARS = 120           # bars of rolling high for the dip buy
+FAST_SPAN = 8            # fast EMA length
+SLOW_SPAN = 90           # slow EMA length
+RISE_BPS = 10            # slow-EMA climb over RISE_BARS that a cross needs
+RISE_BARS = 30           # bars of slow-EMA climb for the cross entry
+FIRST_TRADE_BAR = 40     # earliest bar the cross entry may fire on
+SIZE_BPS = 10000         # 100% of equity in each trade
+STOP_BPS = 200           # hard stop under the decision close
+TRAIL_BPS = 150          # trailing stop under the best close since entry
+MIN_HOLD = 20            # bars before the trailing stop can fire
+REST_BARS = 30           # bars to wait after an exit before a new entry
+EQUITY_FLOOR_BPS = 9000  # no new entries under 90% of peak equity
+SLIP_CAP_BPS = 200       # max slippage named on every order
 
 
-class Bot:
-    """Keeps the indicator state and decides one reply per batch."""
+class DipTrendTrader:
+    """Indicator state plus the one-reply-per-batch decision."""
 
     def __init__(self):
-        self.closes = []
-        self.fast = None
-        self.slow = None
-        self.prev_fast = None
-        self.prev_slow = None
-        self.slow_history = []
-        self.fill_price = 0.0
-        self.high_since_entry = 0.0
-        self.entry_bar = -10 ** 9
-        self.exit_bar = -10 ** 9
-        self.best_equity = 0.0
+        self.px = []               # closes in USD, arrival order
+        self.ema_f = None          # fast EMA
+        self.ema_s = None          # slow EMA
+        self.ema_f_prev = None     # fast EMA one bar ago
+        self.ema_s_prev = None     # slow EMA one bar ago
+        self.ema_s_path = []       # slow EMA history, for the climb check
+        self.buy_px = 0.0          # decision close of the current trade
+        self.best_px = 0.0         # best close since entry
+        self.open_bar = -10 ** 9
+        self.shut_bar = -10 ** 9
+        self.equity_top = 0.0
         self.bar_no = 0
-        self.seen_t = None
+        self.last_t = None
 
-    def _ema_step(self, close):
-        self.prev_fast, self.prev_slow = self.fast, self.slow
-        if self.fast is None:
-            self.fast = self.slow = close
+    def _roll_ema(self, close):
+        self.ema_f_prev, self.ema_s_prev = self.ema_f, self.ema_s
+        if self.ema_f is None:
+            self.ema_f = self.ema_s = close
         else:
-            self.fast += (2.0 / (EMA_FAST + 1)) * (close - self.fast)
-            self.slow += (2.0 / (EMA_SLOW + 1)) * (close - self.slow)
-        self.slow_history.append(self.slow)
+            self.ema_f += (2.0 / (FAST_SPAN + 1)) * (close - self.ema_f)
+            self.ema_s += (2.0 / (SLOW_SPAN + 1)) * (close - self.ema_s)
+        self.ema_s_path.append(self.ema_s)
 
-    def _slow_slope_bps(self):
-        hist = self.slow_history
-        if len(hist) <= SLOPE_WINDOW:
-            ref = hist[0]
-        else:
-            ref = hist[-SLOPE_WINDOW - 1]
+    def _slow_climb_bps(self):
+        path = self.ema_s_path
+        ref = path[-RISE_BARS - 1] if len(path) > RISE_BARS else path[0]
         if not ref:
             return 0.0
-        return (self.slow - ref) / ref * 10000.0
+        return (self.ema_s - ref) / ref * 10000.0
+
+    def _dip_signal(self, close):
+        top = max(self.px[-DIP_BARS:])
+        return (
+            close < top * (1 - DIP_BPS / 10000)
+            and close > self.ema_f
+            and close > self.px[-2]
+        )
+
+    def _cross_signal(self, close):
+        return (
+            len(self.px) >= FIRST_TRADE_BAR
+            and self.ema_f_prev is not None
+            and self.ema_s_prev is not None
+            and self.ema_f > self.ema_s
+            and self.ema_f_prev <= self.ema_s_prev
+            and close > self.ema_s
+            and self._slow_climb_bps() >= RISE_BPS
+        )
 
     def decide(self, state, batch):
-        bar = state.latest.get(SYMBOL)
+        bar = state.latest.get(ASSET)
         if bar is None:
             return []
-        raw_close = int(bar["c"])
-        if raw_close <= 0:
+        raw = int(bar["c"])
+        if raw <= 0:
             return []
-        scale = state.symbols[SYMBOL]["price_scale"]
-        close = raw_close / (10 ** scale)
-        # A batch can repeat the latest bar; count each bar once.
-        if self.seen_t == bar.get("t"):
-            return []
-        self.seen_t = bar.get("t")
+        scale = state.symbols[ASSET]["price_scale"]
+        close = raw / (10 ** scale)
+        if self.last_t == bar.get("t"):
+            return []  # a batch can repeat the latest bar; count it once
+        self.last_t = bar.get("t")
         self.bar_no += 1
-        self.closes.append(close)
-        self._ema_step(close)
+        self.px.append(close)
+        self._roll_ema(close)
 
         if state.warming_up:
             return []
 
         equity = state.equity
-        if equity > self.best_equity:
-            self.best_equity = equity
-        holding = state.positions.get(SYMBOL)
-        qty = holding.qty if holding is not None else 0
-        n = len(self.closes)
+        if equity > self.equity_top:
+            self.equity_top = equity
+        held = state.positions.get(ASSET)
+        qty = held.qty if held is not None else 0
 
         if qty == 0:
-            if self.bar_no - self.exit_bar < COOLDOWN:
+            if self.bar_no - self.shut_bar < REST_BARS:
                 return []
-            if n < DIP_WINDOW:
+            if len(self.px) < DIP_BARS:
                 return []
-            if equity * 10000 < self.best_equity * EQUITY_FLOOR_BPS:
+            if equity * 10000 < self.equity_top * EQUITY_FLOOR_BPS:
                 return []
-            # Entry A: dip + bounce.
-            rolling_high = max(self.closes[-DIP_WINDOW:])
-            if (
-                close < rolling_high * (1 - DIP_BPS / 10000)
-                and close > self.fast
-                and close > self.closes[-2]
-            ):
-                return self._open(state, equity)
-            # Entry B: trend cross with a rising slow EMA.
-            if (
-                n >= TREND_MIN_BARS
-                and self.prev_fast is not None
-                and self.prev_slow is not None
-                and self.fast > self.slow
-                and self.prev_fast <= self.prev_slow
-                and close > self.slow
-                and self._slow_slope_bps() >= SLOPE_BPS
-            ):
-                return self._open(state, equity)
+            if self._dip_signal(close) or self._cross_signal(close):
+                return self._enter(state, equity)
             return []
 
-        # Holding: track the peak, then apply the exit discipline.
-        if close > self.high_since_entry:
-            self.high_since_entry = close
-        if close < self.fill_price * (1 - STOP_BPS / 10000):
-            return self._close(state, qty)
+        if close > self.best_px:
+            self.best_px = close
+        if close < self.buy_px * (1 - STOP_BPS / 10000):
+            return self._leave(state, qty)
         if (
-            self.bar_no - self.entry_bar >= MIN_HOLD
-            and close < self.high_since_entry * (1 - TRAIL_BPS / 10000)
+            self.bar_no - self.open_bar >= MIN_HOLD
+            and close < self.best_px * (1 - TRAIL_BPS / 10000)
         ):
-            return self._close(state, qty)
+            return self._leave(state, qty)
         return []
 
-    def _open(self, state, equity):
-        spend = min(state.cash, state.weight_room(SYMBOL), equity * TRADE_SIZE_BPS // 10000)
+    def _enter(self, state, equity):
+        spend = min(state.cash, state.weight_room(ASSET), equity * SIZE_BPS // 10000)
         if spend < 1_000_000:  # at least 1 USDC
             return []
-        self.entry_bar = self.bar_no
-        self.fill_price = self.closes[-1]
-        self.high_since_entry = self.closes[-1]
+        self.open_bar = self.bar_no
+        self.buy_px = self.px[-1]
+        self.best_px = self.px[-1]
         return [{
             "side": "buy",
-            "symbol": SYMBOL,
+            "symbol": ASSET,
             "notional_quote_units": int(spend),
-            "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            "max_slippage_bps": SLIP_CAP_BPS,
         }]
 
-    def _close(self, state, qty):
-        self.exit_bar = self.bar_no
+    def _leave(self, state, qty):
+        self.shut_bar = self.bar_no
         return [{
             "side": "sell",
-            "symbol": SYMBOL,
+            "symbol": ASSET,
             "qty": int(qty),
-            "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            "max_slippage_bps": SLIP_CAP_BPS,
         }]
 
 
-def main():
-    bot = Bot()
-
-    def on_batch(state, batch):
-        return bot.decide(state, batch)
-
-    def on_done(state, done):
-        return None
-
-    makefun_bars.run(on_batch, on_done=on_done)
+def run_bot():
+    trader = DipTrendTrader()
+    makefun_bars.run(lambda state, batch: trader.decide(state, batch),
+                     on_done=lambda state, done: None)
 
 
 if __name__ == "__main__":
-    main()
+    run_bot()
