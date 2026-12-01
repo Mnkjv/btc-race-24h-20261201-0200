@@ -21,6 +21,8 @@ One way out (once in, after MIN_HOLD_BARS):
   - Trailing stop TRAIL_BPS below the highest close since entry.
   - No exit on EMA cross-down: on the dev window the cross fired
     mid-rise and gave money back; the trail does the job instead.
+    On this kit's dev window the one dip trade never hits its trail:
+    it rides the recovery to the close of the window.
 
 Risk: full equity per trade, no pyramiding, a cooldown after every exit,
 and no new entries once equity has fallen 10% below its peak (protects
@@ -46,9 +48,10 @@ EMA_FAST = 8             # fast EMA span
 EMA_SLOW = 90            # slow EMA span
 SLOPE_BPS = 10           # slow-EMA rise over SLOPE_WINDOW bars for the trend entry
 SLOPE_WINDOW = 30
+TREND_MIN_BARS = 40   # bars of history before the trend entry may fire
 TRADE_SIZE_BPS = 10000   # 100% of equity per entry
 STOP_BPS = 200           # hard stop below the fill
-TRAIL_BPS = 100          # trailing stop below the peak since entry
+TRAIL_BPS = 150          # trailing stop below the peak since entry
 MIN_HOLD = 20            # bars before the trailing stop may exit
 COOLDOWN = 30            # bars after an exit before a new entry
 EQUITY_FLOOR_BPS = 9000  # stop opening once equity is below 90% of its peak
@@ -136,7 +139,7 @@ class Bot:
                 return self._open(state, equity)
             # Entry B: trend cross with a rising slow EMA.
             if (
-                n >= EMA_SLOW
+                n >= TREND_MIN_BARS
                 and self.prev_fast is not None
                 and self.prev_slow is not None
                 and self.fast > self.slow

@@ -20,7 +20,7 @@ one exit discipline:
 - **Trend buy:** EMA(8) crosses above EMA(90) while the close sits above
   EMA(90) and EMA(90) itself is rising at least 10 bps over 30 bars. Catches
   the recovery leg that starts without a deep dip.
-- **Exits:** hard stop 200 bps below the fill, trailing stop 100 bps below the
+- **Exits:** hard stop 200 bps below the fill, trailing stop 150 bps below the
   peak since entry (after a 20-bar minimum hold). No exit on EMA cross-down:
   on the dev window the cross fired mid-rise and gave money back.
 - **Risk:** full equity per trade, no pyramiding, a 30-bar cooldown after any
